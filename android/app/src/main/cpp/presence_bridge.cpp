@@ -142,7 +142,9 @@ Java_com_anipresence_presence_NativeDiscordBridge_nativeUpdate(
 
     g_client->UpdateRichPresence(activity, [](discordpp::ClientResult result) {
         if (!result.Successful()) {
-            __android_log_print(ANDROID_LOG_WARN, TAG, "UpdateRichPresence failed");
+            __android_log_print(ANDROID_LOG_WARN, TAG,
+                "UpdateRichPresence failed: %s (%s)", result.ToString().c_str(),
+                result.Error().c_str());
         }
     });
     return JNI_TRUE;

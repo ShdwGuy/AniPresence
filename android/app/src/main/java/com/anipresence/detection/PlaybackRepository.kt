@@ -51,7 +51,7 @@ object PlaybackRepository {
         events.joinToString(";") { "${it.meaningfulKey()}@${it.state}" }
 
     fun addListener(l: (PlaybackEvent?) -> Unit) {
-        listeners.add(l)
+        listeners.addIfAbsent(l)
     }
 
     fun removeListener(l: (PlaybackEvent?) -> Unit) {
@@ -59,7 +59,7 @@ object PlaybackRepository {
     }
 
     fun addSnapshotListener(l: (List<PlaybackEvent>) -> Unit) {
-        snapshotListeners.add(l)
+        snapshotListeners.addIfAbsent(l)
     }
 
     fun removeSnapshotListener(l: (List<PlaybackEvent>) -> Unit) {

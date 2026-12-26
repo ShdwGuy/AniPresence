@@ -100,6 +100,10 @@ object Analyzer {
         }
         if (hasTitle && event.durationMs >= 10 * 60 * 1000) return MediaKind.VIDEO
         if (hasTitle && event.artist.isNotBlank()) return MediaKind.MUSIC
+        // A titled session with no music hints left is generic video, not
+        // noise: unlisted players often omit duration/episode metadata,
+        // and UNKNOWN here silently suppresses all Discord presence.
+        if (hasTitle) return MediaKind.VIDEO
         return MediaKind.UNKNOWN
     }
 

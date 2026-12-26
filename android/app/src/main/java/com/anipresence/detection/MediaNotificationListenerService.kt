@@ -123,7 +123,7 @@ class MediaNotificationListenerService : NotificationListenerService() {
                 }
             return
         }
-        var anyPlaying = false
+        var anyActive = false
         for (controller in controllers.values) {
             val event = controller.toEvent() ?: continue
             if (event.title.isBlank() && event.displayTitle.isBlank()) continue
@@ -131,12 +131,14 @@ class MediaNotificationListenerService : NotificationListenerService() {
                 event.state == "buffering"
             ) {
                 PlaybackRepository.publish(event)
-                if (event.isPlaying) anyPlaying = true
+                anyActive = true
             } else {
                 PlaybackRepository.removeForPackage(event.packageName, "media_session")
             }
         }
-        if (anyPlaying) PresenceService.start(applicationContext)
+        // Paused/buffering sessions also publish presence (no ticking
+        // timestamps), so don't only revive the service while playing.
+        if (anyActive) PresenceService.start(applicationContext)
     }
 
     private fun MediaController.toEvent(): PlaybackEvent? {

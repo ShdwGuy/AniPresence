@@ -48,6 +48,20 @@ class AnalyzerTest {
     }
 
     @Test
+    fun classify_titledSessionWithoutMetadataIsVideo() {
+        val e = PlaybackEvent(
+            packageName = "com.example.player",
+            title = "Mushoku Tensei",
+            state = "playing",
+        )
+        assertEquals(MediaKind.VIDEO, Analyzer.fallbackClassify(e))
+        assertEquals(
+            MediaKind.UNKNOWN,
+            Analyzer.fallbackClassify(PlaybackEvent(packageName = "com.example.player"))
+        )
+    }
+
+    @Test
     fun classify_dialerIgnored() {
         val e = PlaybackEvent(packageName = "com.google.android.dialer", title = "Mom")
         assertEquals(MediaKind.UNKNOWN, Analyzer.fallbackClassify(e))

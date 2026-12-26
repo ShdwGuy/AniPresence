@@ -154,7 +154,9 @@ class PresenceService : Service() {
         var mapping: com.anipresence.sync.MappingRecord? = null
         var confidence = 0.0
         var confirmed = false
-        if (prelim.kind == MediaKind.ANIME && settings.syncEnabled) {
+        // Resolve covers/links for presence too, not just sync: the sync
+        // enqueue below stays gated on syncEnabled + shouldSync.
+        if (prelim.kind == MediaKind.ANIME || prelim.kind == MediaKind.VIDEO) {
             val res = resolver.resolve(event, prelim.series)
             mapping = res.mapping
             confidence = res.confidence
@@ -245,10 +247,12 @@ class PresenceService : Service() {
         val primaryUrl = mapping?.anilistUrl?.ifBlank { null }
             ?: mapping?.malUrl?.ifBlank { null }
             ?: ""
+        // Main photo: matched AniList/MAL cover first, else the player's
+        // own poster/album art URI (many players set one; Discord accepts
+        // external https image URLs as assets).
         val largeImage = when {
             !mapping?.coverUrl.isNullOrBlank() -> mapping!!.coverUrl
-            analysis.kind == MediaKind.MUSIC && event.artUri.startsWith("https://") ->
-                event.artUri
+            event.artUri.startsWith("https://") -> event.artUri
             else -> ""
         }
         val buttons = mutableListOf<Pair<String, String>>()

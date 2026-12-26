@@ -139,6 +139,12 @@ pub fn classify_media(hints: &MediaHints) -> MediaKind {
     if has_title && has_artist {
         return MediaKind::MusicAudio;
     }
+    // A titled session with no music hints left is generic video, not
+    // noise: unlisted players often omit duration/episode metadata, and
+    // Unknown here silently suppresses all Discord presence.
+    if has_title {
+        return MediaKind::GenericVideo;
+    }
     MediaKind::Unknown
 }
 
@@ -200,6 +206,15 @@ mod tests {
         let mut h = hints("com.google.android.dialer");
         h.title = "Mom".into();
         assert_eq!(classify_media(&h), MediaKind::Unknown);
+    }
+
+    #[test]
+    fn titled_session_without_metadata_is_video() {
+        // Unlisted player, no duration/artist/episode hints: still a
+        // presence-eligible video session, not Unknown.
+        let mut h = hints("eu.kanade.tachiyomi.aniyomi");
+        h.title = "Mushoku Tensei".into();
+        assert_eq!(classify_media(&h), MediaKind::GenericVideo);
     }
 
     #[test]

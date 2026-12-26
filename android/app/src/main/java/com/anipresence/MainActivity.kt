@@ -7,6 +7,8 @@ import android.app.AppOpsManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -44,6 +46,8 @@ import com.anipresence.sync.MalClient
 import com.anipresence.sync.MediaDbHelper
 import com.anipresence.sync.ProviderException
 import com.anipresence.sync.TokenVault
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -65,6 +69,8 @@ private const val WORKER_BASE_URL = "https://anipresence.farseen.workers.dev"
 class MainActivity : Activity() {
 
     private val executor = Executors.newSingleThreadExecutor()
+    private val imageExecutor = Executors.newCachedThreadPool()
+    private val coverCache = HashMap<String, Bitmap>()
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var settings: SettingsStore
     private lateinit var vault: TokenVault
@@ -94,6 +100,8 @@ class MainActivity : Activity() {
         val totalEpisodes: Int,
         val provider: String,
         val siteUrl: String,
+        /** Main cover art URL (AniList coverImage / MAL main_picture). */
+        val coverUrl: String = "",
     )
 
     private var watchingEntries: List<WatchingUiEntry> = emptyList()
@@ -157,6 +165,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         executor.shutdownNow()
+        imageExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -528,9 +537,12 @@ class MainActivity : Activity() {
         // In-app release notes / service info.
         root.addView(sectionLabel("WHAT'S NEW"))
         val newsCard = card()
-        newsCard.addView(text("v1.1.0", 15f, bold = true))
+        newsCard.addView(text("v1.1.1", 15f, bold = true))
         newsCard.addView(text(
-            "• Currently watching: your AniList (Current) and MyAnimeList " +
+            "• Presence fix: sessions from unlisted players now publish " +
+                "instead of being silently dropped, and Discord shows the " +
+                "anime's main cover art.\n" +
+                "• Currently watching: your AniList (Current) and MyAnimeList " +
                 "(watching) anime now show in the app.\n" +
                 "• Custom Presence editor: name, details, state, emoji, type, " +
                 "images, buttons and timers, published via the official " +
@@ -728,6 +740,7 @@ class MainActivity : Activity() {
                             totalEpisodes = e.totalEpisodes,
                             provider = "AniList",
                             siteUrl = e.siteUrl,
+                            coverUrl = e.coverUrl,
                         )
                     }
                 } catch (t: Throwable) {
@@ -747,6 +760,7 @@ class MainActivity : Activity() {
                             totalEpisodes = e.totalEpisodes,
                             provider = "MyAnimeList",
                             siteUrl = "https://myanimelist.net/anime/${e.id}",
+                            coverUrl = e.pictureUrl,
                         )
                     }
                 } catch (t: Throwable) {
@@ -825,12 +839,89 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Load a remote cover/poster into [view] (placeholder shows until it lands). */
+    private fun loadRemoteImage(view: ImageView, url: String) {
+        view.tag = url
+        synchronized(coverCache) { coverCache[url] }?.let { bmp ->
+            view.scaleType = ImageView.ScaleType.CENTER_CROP
+            view.setImageBitmap(bmp)
+            return
+        }
+        imageExecutor.execute {
+            val bmp = fetchCoverBitmap(url) ?: return@execute
+            synchronized(coverCache) {
+                if (coverCache.size > 96) coverCache.clear()
+                coverCache[url] = bmp
+            }
+            runOnUiThread {
+                if (view.tag == url) {
+                    view.scaleType = ImageView.ScaleType.CENTER_CROP
+                    view.setImageBitmap(bmp)
+                }
+            }
+        }
+    }
+
+    private fun fetchCoverBitmap(url: String): Bitmap? = try {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        conn.connectTimeout = 10_000
+        conn.readTimeout = 15_000
+        conn.instanceFollowRedirects = true
+        conn.setRequestProperty("User-Agent", "AniPresence Android")
+        val bytes = conn.inputStream.use { it.readBytes() }
+        if (bytes.isEmpty()) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        while (bounds.outWidth / sample > 320 || bounds.outHeight / sample > 320) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun roundedClip(view: View, radiusDp: Int) {
+        view.clipToOutline = true
+        view.outlineProvider = object : android.view.ViewOutlineProvider() {
+            override fun getOutline(
+                v: View,
+                outline: android.graphics.Outline,
+            ) {
+                outline.setRoundRect(0, 0, v.width, v.height, dp(radiusDp).toFloat())
+            }
+        }
+    }
+
     private fun watchingEntryCard(entry: WatchingUiEntry): View {
         val c = card()
         if (entry.siteUrl.isNotBlank()) {
             c.setOnClickListener { openBrowser(entry.siteUrl) }
         }
-        c.addView(text(
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        // Main cover art (AniList coverImage.extraLarge / MAL main_picture).
+        val cover = ImageView(this).apply {
+            setImageResource(R.drawable.ic_logo)
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = roundRect(color(R.color.ap_bg), color(R.color.ap_card_stroke), 12)
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            roundedClip(this, 12)
+            layoutParams = LinearLayout.LayoutParams(dp(58), dp(84))
+        }
+        if (entry.coverUrl.startsWith("https://")) loadRemoteImage(cover, entry.coverUrl)
+        row.addView(cover)
+
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+        }
+        col.addView(text(
             entry.title.ifBlank { "(unknown anime)" }, 15f, bold = true,
         ).apply { maxLines = 2 })
         val subtitle = when {
@@ -840,7 +931,7 @@ class MainActivity : Activity() {
             entry.totalEpisodes > 0 -> "${entry.totalEpisodes} episodes · not started yet"
             else -> "On your ${entry.provider} watching list"
         }
-        c.addView(text(subtitle, 13f, R.color.ap_text_secondary).apply {
+        col.addView(text(subtitle, 13f, R.color.ap_text_secondary).apply {
             setPadding(0, dp(4), 0, 0)
             maxLines = 1
         })
@@ -853,7 +944,9 @@ class MainActivity : Activity() {
             color(R.color.ap_text_primary),
             color(R.color.ap_violet),
         ))
-        c.addView(pillsRow)
+        col.addView(pillsRow)
+        row.addView(col)
+        c.addView(row)
         if (entry.totalEpisodes > 0) {
             val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
                 max = 1000
@@ -1315,6 +1408,8 @@ class MainActivity : Activity() {
             }
             layoutParams = LinearLayout.LayoutParams(dp(46), dp(46))
         }
+        // Player poster/album art replaces the app icon when available.
+        if (event.artUri.startsWith("https://")) loadRemoteImage(badge, event.artUri)
         row.addView(badge)
 
         val col = LinearLayout(this).apply {
@@ -1510,6 +1605,7 @@ class MainActivity : Activity() {
             }
             layoutParams = LinearLayout.LayoutParams(dp(62), dp(62))
         }
+        if (chosen.artUri.startsWith("https://")) loadRemoteImage(thumb, chosen.artUri)
         bodyRow.addView(thumb)
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL

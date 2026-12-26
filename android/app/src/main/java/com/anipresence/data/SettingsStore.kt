@@ -27,6 +27,12 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean("sync_enabled", true)
         set(v) = prefs.edit().putBoolean("sync_enabled", v).apply()
 
+    /** Show the top AniList/MAL currently-watching anime on Discord
+     *  while nothing is playing (idle Watching presence). */
+    var idleWatchingPresenceEnabled: Boolean
+        get() = prefs.getBoolean("idle_watching_presence_enabled", true)
+        set(v) = prefs.edit().putBoolean("idle_watching_presence_enabled", v).apply()
+
     /** Per-provider "token rejected, please reconnect" flags for the UI. */
     fun needsReauth(provider: String): Boolean = prefs.getBoolean("reauth_$provider", false)
     fun setNeedsReauth(provider: String, v: Boolean) {
@@ -155,5 +161,12 @@ class SettingsStore(context: Context) {
 
     companion object {
         const val MAX_HISTORY = 30
+
+        // Persisted top currently-watching entry for idle Discord presence.
+        const val IDLE_WATCH_TITLE = "idle_watch_title"
+        const val IDLE_WATCH_STATE = "idle_watch_state"
+        const val IDLE_WATCH_COVER = "idle_watch_cover"
+        const val IDLE_WATCH_URL = "idle_watch_url"
+        const val IDLE_WATCH_PROVIDER = "idle_watch_provider"
     }
 }

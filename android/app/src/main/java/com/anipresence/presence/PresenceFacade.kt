@@ -2,6 +2,7 @@ package com.anipresence.presence
 
 import android.content.Context
 import com.anipresence.BuildConfig
+import com.anipresence.core.Analyzer
 import com.anipresence.data.SettingsStore
 
 /**
@@ -57,14 +58,47 @@ class PresenceFacade(context: Context) {
 
     @Synchronized
     fun clear() {
-        if (lastSignature != null) {
-            clearLocked()
-        }
+        clearLocked()
     }
 
     private fun clearLocked() {
-        if (initialized) DiscordNative.clear()
+        // Safe even before init: the native clear is a no-op without a client.
+        if (DiscordNative.libraryLoaded) DiscordNative.clear()
         lastSignature = null
+    }
+
+    /**
+     * Idle presence: show the top AniList/MAL currently-watching anime
+     * while nothing is playing. No-op when the toggle is off.
+     */
+    fun publishIdleWatching(
+        title: String,
+        state: String,
+        coverUrl: String,
+        siteUrl: String,
+        provider: String,
+    ): Boolean {
+        if (!settings.idleWatchingPresenceEnabled || title.isBlank()) return false
+        val buttons = if (siteUrl.isNotBlank()) {
+            listOf(provider.ifBlank { "More" } to siteUrl)
+        } else {
+            emptyList()
+        }
+        return publish(
+            PresenceRequest(
+                type = PresenceRequest.TYPE_WATCHING,
+                details = Analyzer.truncateDiscord(title),
+                state = Analyzer.truncateDiscord(state),
+                largeImage = coverUrl,
+                largeText = Analyzer.truncateDiscord(title),
+                largeUrl = siteUrl,
+                smallImage = if (provider == "AniList") "anilist" else "myanimelist",
+                smallText = "Currently watching",
+                smallUrl = siteUrl,
+                detailsUrl = siteUrl,
+                buttons = buttons,
+            )
+        )
     }
 
     private fun ensureInitialized(): Boolean {

@@ -47,6 +47,11 @@ class PresenceService : Service() {
     @Volatile
     private var lastHistoryKey: String? = null
 
+    /** True while the shown activity is the idle currently-watching one;
+     *  onDestroy must not clear it (the native thread outlives the service). */
+    @Volatile
+    private var publishedIdleWatching = false
+
     @Volatile
     private var lastAppPkg: String? = null
 
@@ -59,8 +64,11 @@ class PresenceService : Service() {
         when {
             settings.customActive -> executor.execute { publishCustom() }
             isAppsRpcActive() -> executor.execute { pollForegroundApp() }
-            else -> {
-                facade.clear()
+            else -> executor.execute {
+                // Nothing playing: fall back to the idle currently-watching
+                // presence instead of clearing, if one is stored.
+                publishedIdleWatching = publishStoredIdleWatching()
+                if (!publishedIdleWatching) facade.clear()
                 stopSelf()
             }
         }
@@ -113,7 +121,7 @@ class PresenceService : Service() {
         PlaybackRepository.removeListener(playbackListener)
         main.removeCallbacks(clearRunnable)
         main.removeCallbacks(appPollRunnable)
-        facade.clear()
+        if (!publishedIdleWatching) facade.clear()
         executor.shutdownNow()
         super.onDestroy()
     }
@@ -144,6 +152,7 @@ class PresenceService : Service() {
 
         if (event.packageName == packageName) return
         if (settings.packageMode(event.packageName) == "ignore") {
+            publishedIdleWatching = false
             facade.clear()
             return
         }
@@ -189,12 +198,14 @@ class PresenceService : Service() {
             MediaKind.UNKNOWN -> false
         }
         if (!presenceAllowed) {
+            publishedIdleWatching = false
             facade.clear()
             return
         }
 
         val req = buildRequest(event, analysis, mapping)
         if (req != null && facade.publish(req)) {
+            publishedIdleWatching = false
             recordHistory(
                 analysis.details,
                 when (analysis.kind) {
@@ -279,6 +290,19 @@ class PresenceService : Service() {
             detailsUrl = primaryUrl,
             stateUrl = "",
             buttons = buttons.take(2),
+        )
+    }
+
+    /** Publish the stored top currently-watching entry (idle presence). */
+    private fun publishStoredIdleWatching(): Boolean {
+        val title = settings.getString(SettingsStore.IDLE_WATCH_TITLE).orEmpty()
+        if (title.isBlank()) return false
+        return facade.publishIdleWatching(
+            title = title,
+            state = settings.getString(SettingsStore.IDLE_WATCH_STATE).orEmpty(),
+            coverUrl = settings.getString(SettingsStore.IDLE_WATCH_COVER).orEmpty(),
+            siteUrl = settings.getString(SettingsStore.IDLE_WATCH_URL).orEmpty(),
+            provider = settings.getString(SettingsStore.IDLE_WATCH_PROVIDER).orEmpty(),
         )
     }
 

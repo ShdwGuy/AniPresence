@@ -16,6 +16,7 @@ import androidx.core.content.ContextCompat
 import com.anipresence.core.Analyzer
 import com.anipresence.core.MediaKind
 import com.anipresence.core.PlaybackEvent
+import com.anipresence.data.IdleWatchEntry
 import com.anipresence.data.SettingsStore
 import com.anipresence.detection.PlaybackRepository
 import com.anipresence.sync.MatchResolver
@@ -53,6 +54,9 @@ class PresenceService : Service() {
     private var publishedIdleWatching = false
 
     @Volatile
+    private var idleIndex = 0
+
+    @Volatile
     private var lastAppPkg: String? = null
 
     @Volatile
@@ -65,11 +69,16 @@ class PresenceService : Service() {
             settings.customActive -> executor.execute { publishCustom() }
             isAppsRpcActive() -> executor.execute { pollForegroundApp() }
             else -> executor.execute {
-                // Nothing playing: fall back to the idle currently-watching
-                // presence instead of clearing, if one is stored.
-                publishedIdleWatching = publishStoredIdleWatching()
-                if (!publishedIdleWatching) facade.clear()
-                stopSelf()
+                // Nothing playing: rotate through the whole currently-
+                // watching list on Discord (one activity at a time — Discord
+                // replaces same-app updates) instead of clearing.
+                if (publishNextIdle(record = true)) {
+                    startIdleRotation()
+                } else {
+                    publishedIdleWatching = false
+                    facade.clear()
+                    stopSelf()
+                }
             }
         }
     }
@@ -88,6 +97,27 @@ class PresenceService : Service() {
 
     private fun isAppsRpcActive(): Boolean =
         settings.appsRpcEnabled && settings.selectedApps().isNotEmpty()
+
+    /**
+     * Idle slideshow: Discord shows one activity per application, so cycle
+     * through every currently-watching entry (15s each — Discord's RPC
+     * update interval). Re-publishing also resets Discord's elapsed timer.
+     */
+    private val idleRotateRunnable = object : Runnable {
+        override fun run() {
+            if (!settings.customActive && !isAppsRpcActive() &&
+                PlaybackRepository.activeEvents().isEmpty()
+            ) {
+                executor.execute { publishNextIdle(record = false) }
+            }
+            main.postDelayed(this, IDLE_ROTATE_MS)
+        }
+    }
+
+    private fun startIdleRotation() {
+        main.removeCallbacks(idleRotateRunnable)
+        main.postDelayed(idleRotateRunnable, IDLE_ROTATE_MS)
+    }
 
     private val playbackListener: (PlaybackEvent?) -> Unit = { event ->
         executor.execute { handle(event) }
@@ -111,7 +141,14 @@ class PresenceService : Service() {
             if (settings.customActive) {
                 publishCustom()
             } else {
-                PlaybackRepository.current?.let { handle(it) }
+                val current = PlaybackRepository.current
+                if (current != null) {
+                    handle(current)
+                } else if (settings.idleWatchingPresenceEnabled &&
+                    !isAppsRpcActive() && publishNextIdle(record = true)
+                ) {
+                    startIdleRotation()
+                }
             }
         }
         return START_STICKY
@@ -121,6 +158,7 @@ class PresenceService : Service() {
         PlaybackRepository.removeListener(playbackListener)
         main.removeCallbacks(clearRunnable)
         main.removeCallbacks(appPollRunnable)
+        main.removeCallbacks(idleRotateRunnable)
         if (!publishedIdleWatching) facade.clear()
         executor.shutdownNow()
         super.onDestroy()
@@ -142,6 +180,7 @@ class PresenceService : Service() {
         lastMeaningfulKey = key
         lastHandledAtMs = now
         main.removeCallbacks(clearRunnable)
+        main.removeCallbacks(idleRotateRunnable)
 
         // A pinned custom presence wins over media (and app) automation
         // until the user clears it in the UI.
@@ -293,17 +332,43 @@ class PresenceService : Service() {
         )
     }
 
-    /** Publish the stored top currently-watching entry (idle presence). */
-    private fun publishStoredIdleWatching(): Boolean {
+    /** Stored currently-watching entries for idle rotation (single-entry
+     *  keys are the fallback for data saved before list persistence). */
+    private fun idleEntries(): List<IdleWatchEntry> {
+        val list = settings.loadIdleWatchingList()
+        if (list.isNotEmpty()) return list
         val title = settings.getString(SettingsStore.IDLE_WATCH_TITLE).orEmpty()
-        if (title.isBlank()) return false
-        return facade.publishIdleWatching(
-            title = title,
-            state = settings.getString(SettingsStore.IDLE_WATCH_STATE).orEmpty(),
-            coverUrl = settings.getString(SettingsStore.IDLE_WATCH_COVER).orEmpty(),
-            siteUrl = settings.getString(SettingsStore.IDLE_WATCH_URL).orEmpty(),
-            provider = settings.getString(SettingsStore.IDLE_WATCH_PROVIDER).orEmpty(),
+        if (title.isBlank()) return emptyList()
+        return listOf(
+            IdleWatchEntry(
+                title = title,
+                state = settings.getString(SettingsStore.IDLE_WATCH_STATE).orEmpty(),
+                coverUrl = settings.getString(SettingsStore.IDLE_WATCH_COVER).orEmpty(),
+                url = settings.getString(SettingsStore.IDLE_WATCH_URL).orEmpty(),
+                provider = settings.getString(SettingsStore.IDLE_WATCH_PROVIDER).orEmpty(),
+            )
         )
+    }
+
+    /** Publish the next entry in the idle rotation. */
+    private fun publishNextIdle(record: Boolean): Boolean {
+        val entries = idleEntries()
+        if (entries.isEmpty()) return false
+        val entry = entries[idleIndex % entries.size]
+        idleIndex++
+        val ok = facade.publishIdleWatching(
+            title = entry.title,
+            state = entry.state,
+            coverUrl = entry.coverUrl,
+            siteUrl = entry.url,
+            provider = entry.provider,
+        )
+        if (ok) {
+            publishedIdleWatching = true
+            if (record) recordHistory(entry.title, "Anime")
+            updateNotificationText(entry.title, "Currently watching · ${entry.provider}")
+        }
+        return ok
     }
 
     // ---- Custom presence + Apps RPC (background executor thread) ----------
@@ -468,6 +533,7 @@ class PresenceService : Service() {
         private const val NOTIF_ID = 1
         private const val CLEAR_GRACE_MS = 20_000L
         private const val APP_POLL_MS = 5_000L
+        private const val IDLE_ROTATE_MS = 15_000L
 
         fun start(context: Context) {
             runCatching {

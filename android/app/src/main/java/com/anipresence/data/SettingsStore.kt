@@ -6,6 +6,28 @@ import com.anipresence.presence.CustomPresence
 import com.anipresence.presence.HistoryEntry
 import com.anipresence.presence.Preset
 
+/** One persisted currently-watching entry for idle/rotating presence. */
+data class IdleWatchEntry(
+    val title: String,
+    val state: String,
+    val coverUrl: String,
+    val url: String,
+    val provider: String,
+) {
+    fun encode(): String =
+        listOf(title, state, coverUrl, url, provider).joinToString(FIELD_SEP)
+
+    companion object {
+        private const val FIELD_SEP = "\u001F"
+
+        fun decode(line: String): IdleWatchEntry? {
+            val parts = line.split(FIELD_SEP)
+            if (parts.size < 5 || parts[0].isBlank()) return null
+            return IdleWatchEntry(parts[0], parts[1], parts[2], parts[3], parts[4])
+        }
+    }
+}
+
 /** Plain (non-secret) settings. Tokens live in [TokenVault], never here. */
 class SettingsStore(context: Context) {
     private val prefs: SharedPreferences =
@@ -69,6 +91,15 @@ class SettingsStore(context: Context) {
         if (value == null) e.remove(key) else e.putString(key, value)
         e.apply()
     }
+
+    fun saveIdleWatchingList(entries: List<IdleWatchEntry>) {
+        val encoded = entries.joinToString("\n") { it.encode() }
+        prefs.edit().putString("idle_watch_list", encoded).apply()
+    }
+
+    fun loadIdleWatchingList(): List<IdleWatchEntry> =
+        prefs.getString("idle_watch_list", null).orEmpty()
+            .split("\n").mapNotNull { IdleWatchEntry.decode(it) }
 
     fun getString(key: String): String? = prefs.getString(key, null)
 

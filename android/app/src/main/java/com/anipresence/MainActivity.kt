@@ -34,6 +34,7 @@ import com.anipresence.core.Analysis
 import com.anipresence.core.Analyzer
 import com.anipresence.core.MediaKind
 import com.anipresence.core.PlaybackEvent
+import com.anipresence.data.IdleWatchEntry
 import com.anipresence.data.SettingsStore
 import com.anipresence.detection.PlaybackRepository
 import com.anipresence.presence.CustomPresence
@@ -471,11 +472,9 @@ class MainActivity : Activity() {
         discordCard.addView(switchRow("Publish presence", { settings.presenceEnabled }) { v ->
             settings.presenceEnabled = v
             if (!v) {
-                PresenceFacade(this).clear()
+                stopIdleWatchingPresence()
             } else {
-                watchingEntries.firstOrNull()?.let {
-                    publishIdleWatchingIfIdle(it, watchingSubtitle(it))
-                }
+                publishIdleWatchingIfIdle()
             }
             rebuildPresencePreview(PlaybackRepository.activeEvents())
         })
@@ -485,11 +484,9 @@ class MainActivity : Activity() {
         ) { v ->
             settings.idleWatchingPresenceEnabled = v
             if (v) {
-                watchingEntries.firstOrNull()?.let {
-                    publishIdleWatchingIfIdle(it, watchingSubtitle(it))
-                }
+                publishIdleWatchingIfIdle()
             } else {
-                PresenceFacade(this).clear()
+                stopIdleWatchingPresence()
             }
             rebuildPresencePreview(PlaybackRepository.activeEvents())
         })
@@ -558,11 +555,11 @@ class MainActivity : Activity() {
         // In-app release notes / service info.
         root.addView(sectionLabel("WHAT'S NEW"))
         val newsCard = card()
-        newsCard.addView(text("v1.1.2", 15f, bold = true))
+        newsCard.addView(text("v1.1.3", 15f, bold = true))
         newsCard.addView(text(
-            "• Idle presence: your top currently-watching anime now shows " +
-                "on Discord (with cover art) even when nothing is playing. " +
-                "Toggle it under Discord settings.\n" +
+            "• Idle presence now cycles through your whole currently-" +
+                "watching list on Discord (15s each, cover art included) " +
+                "when nothing is playing.\n" +
                 "• Presence fix: sessions from unlisted players now publish " +
                 "instead of being silently dropped.\n" +
                 "• Currently watching: your AniList (Current) and MyAnimeList " +
@@ -931,34 +928,43 @@ class MainActivity : Activity() {
         else -> "On your ${entry.provider} watching list"
     }
 
-    /** Store the top watching-list entry and show it on Discord while idle. */
+    /** Persist the whole watching list; PresenceService rotates it on
+     *  Discord while idle (live playback always takes precedence). */
     private fun persistAndPublishIdleWatching() {
-        val entry = watchingEntries.firstOrNull() ?: return
-        val state = watchingSubtitle(entry)
-        settings.putString(SettingsStore.IDLE_WATCH_TITLE, entry.title)
-        settings.putString(SettingsStore.IDLE_WATCH_STATE, state)
-        settings.putString(SettingsStore.IDLE_WATCH_COVER, entry.coverUrl)
-        settings.putString(SettingsStore.IDLE_WATCH_URL, entry.siteUrl)
-        settings.putString(SettingsStore.IDLE_WATCH_PROVIDER, entry.provider)
-        publishIdleWatchingIfIdle(entry, state)
+        val first = watchingEntries.firstOrNull() ?: return
+        settings.saveIdleWatchingList(watchingEntries.map { e ->
+            IdleWatchEntry(
+                title = e.title,
+                state = watchingSubtitle(e),
+                coverUrl = e.coverUrl,
+                url = e.siteUrl,
+                provider = e.provider,
+            )
+        })
+        // Single-entry keys kept for the preview/fallback path.
+        settings.putString(SettingsStore.IDLE_WATCH_TITLE, first.title)
+        settings.putString(SettingsStore.IDLE_WATCH_STATE, watchingSubtitle(first))
+        settings.putString(SettingsStore.IDLE_WATCH_COVER, first.coverUrl)
+        settings.putString(SettingsStore.IDLE_WATCH_URL, first.siteUrl)
+        settings.putString(SettingsStore.IDLE_WATCH_PROVIDER, first.provider)
+        publishIdleWatchingIfIdle()
     }
 
-    private fun publishIdleWatchingIfIdle(entry: WatchingUiEntry, state: String) {
+    private fun publishIdleWatchingIfIdle() {
         if (!settings.idleWatchingPresenceEnabled || !settings.presenceEnabled) return
         if (settings.customActive) return
         if (PlaybackRepository.activeEvents().isNotEmpty()) return
-        executor.execute {
-            val ok = PresenceFacade(applicationContext).publishIdleWatching(
-                title = entry.title,
-                state = state,
-                coverUrl = entry.coverUrl,
-                siteUrl = entry.siteUrl,
-                provider = entry.provider,
-            )
-            if (ok && settings.loadHistory().firstOrNull()?.label != entry.title) {
-                settings.addHistory(entry.title, "Anime")
-            }
+        if (settings.loadIdleWatchingList().isEmpty() &&
+            settings.getString(SettingsStore.IDLE_WATCH_TITLE).isNullOrBlank()
+        ) {
+            return
         }
+        PresenceService.start(this)
+    }
+
+    private fun stopIdleWatchingPresence() {
+        PresenceFacade(this).clear()
+        stopService(Intent(this, PresenceService::class.java))
     }
 
     private fun watchingEntryCard(entry: WatchingUiEntry): View {
@@ -1651,9 +1657,9 @@ class MainActivity : Activity() {
                 bodyRow.addView(col)
                 presenceCard.addView(bodyRow)
                 presenceCard.addView(text(
-                    "Nothing is playing right now — this is what shows on " +
-                        "your Discord profile. Play something and live " +
-                        "presence takes over.",
+                    "Nothing is playing right now — Discord cycles through " +
+                        "your whole currently-watching list (15s each). Play " +
+                        "something and live presence takes over.",
                     11f, R.color.ap_text_muted,
                 ).apply { setPadding(0, dp(12), 0, 0) })
                 return

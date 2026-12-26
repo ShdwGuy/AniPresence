@@ -2,6 +2,9 @@ package com.anipresence.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.anipresence.presence.CustomPresence
+import com.anipresence.presence.HistoryEntry
+import com.anipresence.presence.Preset
 
 /** Plain (non-secret) settings. Tokens live in [TokenVault], never here. */
 class SettingsStore(context: Context) {
@@ -62,4 +65,95 @@ class SettingsStore(context: Context) {
     }
 
     fun getString(key: String): String? = prefs.getString(key, null)
+
+    // ---- Custom presence (custom RPC) -------------------------------------
+    // While active, the custom presence is pinned: PresenceService
+    // publishes it instead of (and keeps it across) media/app automation.
+
+    var customActive: Boolean
+        get() = prefs.getBoolean("custom_active", false)
+        set(v) = prefs.edit().putBoolean("custom_active", v).apply()
+
+    /** Unix seconds when the current custom presence was applied. */
+    var customStartSec: Long
+        get() = prefs.getLong("custom_start_sec", 0)
+        set(v) = prefs.edit().putLong("custom_start_sec", v).apply()
+
+    fun saveCustom(presence: CustomPresence) {
+        prefs.edit().putString("custom_presence", presence.encode()).apply()
+    }
+
+    fun loadCustom(): CustomPresence =
+        CustomPresence.decode(prefs.getString("custom_presence", null))
+
+    // ---- Presets ------------------------------------------------------------
+
+    fun loadPresets(): List<Preset> {
+        val raw = prefs.getString("presets", null).orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return raw.split("\n\n").mapNotNull { Preset.decode(it) }
+    }
+
+    fun savePresets(presets: List<Preset>) {
+        prefs.edit()
+            .putString("presets", presets.joinToString("\n\n") { it.encode() })
+            .apply()
+    }
+
+    fun addPreset(label: String, presence: CustomPresence) {
+        savePresets(loadPresets() + Preset(label, presence))
+    }
+
+    fun deletePreset(index: Int) {
+        val presets = loadPresets().toMutableList()
+        if (index in presets.indices) {
+            presets.removeAt(index)
+            savePresets(presets)
+        }
+    }
+
+    // ---- Presence history -----------------------------------------------------
+
+    fun loadHistory(): List<HistoryEntry> {
+        val raw = prefs.getString("presence_history", null).orEmpty()
+        if (raw.isBlank()) return emptyList()
+        return raw.split("\n").mapNotNull { HistoryEntry.decode(it) }
+    }
+
+    /** Prepend an entry, newest first, capped at [MAX_HISTORY]. */
+    fun addHistory(label: String, kind: String) {
+        if (label.isBlank()) return
+        val entry = HistoryEntry(label, kind, System.currentTimeMillis() / 1000)
+        val merged = (listOf(entry) + loadHistory()).take(MAX_HISTORY)
+        prefs.edit()
+            .putString("presence_history", merged.joinToString("\n") { it.encode() })
+            .apply()
+    }
+
+    fun clearHistory() {
+        prefs.edit().remove("presence_history").apply()
+    }
+
+    // ---- Apps RPC (foreground-app automation) ------------------------------
+
+    var appsRpcEnabled: Boolean
+        get() = prefs.getBoolean("apps_rpc_enabled", false)
+        set(v) = prefs.edit().putBoolean("apps_rpc_enabled", v).apply()
+
+    fun selectedApps(): Set<String> =
+        prefs.getString("selected_apps", null).orEmpty()
+            .split(",").map { it.trim() }.filter { it.isNotBlank() }.toSet()
+
+    fun saveSelectedApps(packages: Set<String>) {
+        prefs.edit().putString("selected_apps", packages.joinToString(",")).apply()
+    }
+
+    /** Wipe every plain setting (tokens are wiped separately via TokenVault). */
+    fun eraseAll() {
+        prefs.edit().clear().apply()
+    }
+
+    companion object {
+        const val MAX_HISTORY = 30
+    }
 }

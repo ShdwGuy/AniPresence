@@ -113,7 +113,14 @@ class MediaNotificationListenerService : NotificationListenerService() {
      */
     private fun publishAll() {
         if (controllers.isEmpty()) {
-            PlaybackRepository.clear()
+            // Drop stale media-session slots only. Clearing everything
+            // would also wipe notification-fallback events (players
+            // without a usable session) that are still posted.
+            PlaybackRepository.activeEvents()
+                .filter { it.source == "media_session" }
+                .forEach {
+                    PlaybackRepository.removeForPackage(it.packageName, "media_session")
+                }
             return
         }
         var anyPlaying = false

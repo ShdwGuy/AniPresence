@@ -4,6 +4,8 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.app.usage.UsageEvents
+import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
 import android.os.Build
@@ -42,10 +44,42 @@ class PresenceService : Service() {
     @Volatile
     private var lastHandledAtMs: Long = 0
 
+    @Volatile
+    private var lastHistoryKey: String? = null
+
+    @Volatile
+    private var lastAppPkg: String? = null
+
+    @Volatile
+    private var appSinceSec: Long = 0
+
     private val clearRunnable = Runnable {
-        facade.clear()
-        stopSelf()
+        // A pinned custom presence and Apps RPC outlive media sessions:
+        // keep the service (and presence) up instead of clearing/stopping.
+        when {
+            settings.customActive -> executor.execute { publishCustom() }
+            isAppsRpcActive() -> executor.execute { pollForegroundApp() }
+            else -> {
+                facade.clear()
+                stopSelf()
+            }
+        }
     }
+
+    /** Periodic foreground-app check for Apps RPC while the service runs. */
+    private val appPollRunnable = object : Runnable {
+        override fun run() {
+            if (settings.customActive) {
+                executor.execute { publishCustom() }
+            } else if (settings.appsRpcEnabled) {
+                executor.execute { pollForegroundApp() }
+            }
+            main.postDelayed(this, APP_POLL_MS)
+        }
+    }
+
+    private fun isAppsRpcActive(): Boolean =
+        settings.appsRpcEnabled && settings.selectedApps().isNotEmpty()
 
     private val playbackListener: (PlaybackEvent?) -> Unit = { event ->
         executor.execute { handle(event) }
@@ -63,13 +97,22 @@ class PresenceService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForegroundCompat()
         PlaybackRepository.addListener(playbackListener)
-        PlaybackRepository.current?.let { executor.execute { handle(it) } }
+        main.removeCallbacks(appPollRunnable)
+        main.post(appPollRunnable)
+        executor.execute {
+            if (settings.customActive) {
+                publishCustom()
+            } else {
+                PlaybackRepository.current?.let { handle(it) }
+            }
+        }
         return START_STICKY
     }
 
     override fun onDestroy() {
         PlaybackRepository.removeListener(playbackListener)
         main.removeCallbacks(clearRunnable)
+        main.removeCallbacks(appPollRunnable)
         facade.clear()
         executor.shutdownNow()
         super.onDestroy()
@@ -91,6 +134,13 @@ class PresenceService : Service() {
         lastMeaningfulKey = key
         lastHandledAtMs = now
         main.removeCallbacks(clearRunnable)
+
+        // A pinned custom presence wins over media (and app) automation
+        // until the user clears it in the UI.
+        if (settings.customActive) {
+            publishCustom()
+            return
+        }
 
         if (event.packageName == packageName) return
         if (settings.packageMode(event.packageName) == "ignore") {
@@ -142,7 +192,17 @@ class PresenceService : Service() {
         }
 
         val req = buildRequest(event, analysis, mapping)
-        if (req != null) facade.publish(req)
+        if (req != null && facade.publish(req)) {
+            recordHistory(
+                analysis.details,
+                when (analysis.kind) {
+                    MediaKind.ANIME -> "Anime"
+                    MediaKind.MUSIC -> "Music"
+                    MediaKind.VIDEO -> "Video"
+                    MediaKind.UNKNOWN -> "Media"
+                },
+            )
+        }
         updateNotification(event, analysis)
 
         // Sync enqueue (worker does the actual provider writes).
@@ -218,6 +278,114 @@ class PresenceService : Service() {
         )
     }
 
+    // ---- Custom presence + Apps RPC (background executor thread) ----------
+
+    private fun publishCustom() {
+        if (!settings.customActive) return
+        val cp = settings.loadCustom()
+        val start = settings.customStartSec
+        val end = if (start > 0 && cp.endAfterMinutes > 0) {
+            start + cp.endAfterMinutes * 60L
+        } else {
+            0L
+        }
+        val req = cp.toRequest(startSeconds = start, endSeconds = end)
+        if (facade.publish(req)) {
+            recordHistory(req.name.ifBlank { req.details }, "Custom")
+        }
+        updateNotificationText(
+            req.name.ifBlank { req.details }.ifBlank { "Custom presence" },
+            "Custom presence · ${cp.typeLabel()}",
+        )
+    }
+
+    /**
+     * Apps RPC: when no media session is active and a user-selected app is
+     * in the foreground (UsageStats), publish it as a Playing presence
+     * with elapsed time since it came to the foreground.
+     */
+    private fun pollForegroundApp() {
+        if (settings.customActive) {
+            publishCustom()
+            return
+        }
+        if (!settings.appsRpcEnabled) return
+        // Media (playing or paused) keeps priority over Apps RPC.
+        if (PlaybackRepository.activeEvents().isNotEmpty()) return
+        val pkg = foregroundPackage()
+        if (pkg.isNullOrBlank() || pkg == packageName || pkg !in settings.selectedApps()) {
+            lastAppPkg = null
+            appSinceSec = 0
+            facade.clear()
+            return
+        }
+        val nowSec = System.currentTimeMillis() / 1000
+        if (pkg != lastAppPkg) {
+            lastAppPkg = pkg
+            appSinceSec = nowSec
+        }
+        val label = appLabel(pkg)
+        val req = PresenceRequest(
+            type = PresenceRequest.TYPE_PLAYING,
+            name = label,
+            details = label,
+            state = "In app",
+            startSeconds = appSinceSec,
+        )
+        if (facade.publish(req)) {
+            recordHistory(label, "Apps RPC")
+        }
+        updateNotificationText(label, "Apps RPC · playing $label")
+    }
+
+    private fun foregroundPackage(): String? = try {
+        val usm = getSystemService(USAGE_STATS_SERVICE) as? UsageStatsManager
+            ?: return null
+        val now = System.currentTimeMillis()
+        val events = usm.queryEvents(now - 30_000, now) ?: return null
+        val ev = UsageEvents.Event()
+        var last: String? = null
+        while (events.hasNextEvent()) {
+            events.getNextEvent(ev)
+            if (ev.eventType == UsageEvents.Event.ACTIVITY_RESUMED ||
+                ev.eventType == UsageEvents.Event.MOVE_TO_FOREGROUND
+            ) {
+                last = ev.packageName
+            }
+        }
+        last
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun appLabel(packageName: String): String = try {
+        val info = packageManager.getApplicationInfo(packageName, 0)
+        packageManager.getApplicationLabel(info).toString()
+    } catch (_: Throwable) {
+        packageName.substringAfterLast('.')
+    }
+
+    private fun recordHistory(label: String, kind: String) {
+        val clean = label.trim()
+        if (clean.isBlank()) return
+        val key = "$kind|$clean"
+        if (key == lastHistoryKey) return
+        lastHistoryKey = key
+        settings.addHistory(clean, kind)
+    }
+
+    private fun updateNotificationText(title: String, text: String) {
+        val n = Notification.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setOngoing(true)
+            .build()
+        runCatching {
+            getSystemService(NotificationManager::class.java)?.notify(NOTIF_ID, n)
+        }
+    }
+
     private fun scheduleClear() {
         main.removeCallbacks(clearRunnable)
         main.postDelayed(clearRunnable, CLEAR_GRACE_MS)
@@ -271,6 +439,7 @@ class PresenceService : Service() {
         private const val CHANNEL_ID = "anipresence_tracking"
         private const val NOTIF_ID = 1
         private const val CLEAR_GRACE_MS = 20_000L
+        private const val APP_POLL_MS = 5_000L
 
         fun start(context: Context) {
             runCatching {

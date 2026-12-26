@@ -10,6 +10,16 @@ data class AniListSearchResult(
     val siteUrl: String,
 )
 
+/** One entry on the viewer's AniList "CURRENT" (currently watching) list. */
+data class AniListWatchingEntry(
+    val id: Long,
+    val titles: List<String>,
+    val progress: Int,
+    val totalEpisodes: Int,
+    val coverUrl: String,
+    val siteUrl: String,
+)
+
 /**
  * AniList GraphQL client. Auth: implicit grant (mobile-recommended, no
  * client secret, ~1-year token, no refresh tokens — reconnect on expiry).
@@ -100,6 +110,72 @@ class AniListClient {
             )
         }
         return out
+    }
+
+    /**
+     * The viewer's currently-watching anime: AniList entries with status
+     * CURRENT (`Page.mediaList(userId, status: CURRENT, type: ANIME)`,
+     * paginated via `pageInfo.hasNextPage`). The user id is not inferred
+     * from the token, so resolve it with [viewer] first.
+     */
+    fun currentlyWatching(token: String, perPage: Int = 50): List<AniListWatchingEntry> {
+        val (userId, _) = viewer(token)
+        if (userId == 0L) return emptyList()
+        val out = mutableListOf<AniListWatchingEntry>()
+        var page = 1
+        while (true) {
+            val data = graphql(
+                """
+                query(${'$'}userId: Int, ${'$'}perPage: Int, ${'$'}page: Int) {
+                  Page(perPage: ${'$'}perPage, page: ${'$'}page) {
+                    pageInfo { hasNextPage }
+                    mediaList(userId: ${'$'}userId, status: CURRENT, type: ANIME) {
+                      progress
+                      media {
+                        id
+                        title { romaji english native }
+                        episodes
+                        coverImage { extraLarge large }
+                        siteUrl
+                      }
+                    }
+                  }
+                }
+                """.trimIndent(),
+                JSONObject()
+                    .put("userId", userId.toInt())
+                    .put("perPage", perPage)
+                    .put("page", page),
+                token,
+                "AniList currently watching",
+            )
+            val pageObj = data.optJSONObject("Page") ?: return out
+            val list = pageObj.optJSONArray("mediaList")
+            if (list != null) {
+                for (i in 0 until list.length()) {
+                    val entry = list.optJSONObject(i) ?: continue
+                    val m = entry.optJSONObject("media") ?: continue
+                    val t = m.optJSONObject("title") ?: JSONObject()
+                    val titles = listOf(
+                        t.optString("english"), t.optString("romaji"), t.optString("native")
+                    ).filter { it.isNotBlank() }
+                    val cover = m.optJSONObject("coverImage") ?: JSONObject()
+                    out += AniListWatchingEntry(
+                        id = m.optLong("id"),
+                        titles = titles,
+                        progress = entry.optInt("progress"),
+                        totalEpisodes = m.optInt("episodes"),
+                        coverUrl = cover.optString("extraLarge")
+                            .ifBlank { cover.optString("large") },
+                        siteUrl = m.optString("siteUrl", ""),
+                    )
+                }
+            }
+            val hasNext = pageObj.optJSONObject("pageInfo")
+                ?.optBoolean("hasNextPage", false) == true
+            if (!hasNext) return out
+            page++
+        }
     }
 
     /** Idempotent progress write; never sends a lower progress than [progress]. */

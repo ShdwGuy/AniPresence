@@ -167,6 +167,13 @@ class MediaDbHelper(context: Context) :
         writableDatabase.delete("sync_queue", "id=?", arrayOf(id.toString()))
     }
 
+    /** Erase all mappings and queued sync jobs (part of "erase all data"). */
+    @Synchronized
+    fun clearAllData() {
+        writableDatabase.delete("mappings", null, null)
+        writableDatabase.delete("sync_queue", null, null)
+    }
+
     @Synchronized
     fun bumpAttempts(id: Long) {
         writableDatabase.execSQL(

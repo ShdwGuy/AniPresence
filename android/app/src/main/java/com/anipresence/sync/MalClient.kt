@@ -11,6 +11,17 @@ data class MalSearchResult(
     val pictureUrl: String,
 )
 
+/** One entry on the viewer's MAL "watching" list. */
+data class MalWatchingEntry(
+    val id: Long,
+    val title: String,
+    val pictureUrl: String,
+    val progress: Int,
+    val totalEpisodes: Int,
+)
+
+data class MalUser(val id: Long, val name: String)
+
 data class MalTokens(
     val accessToken: String,
     val refreshToken: String,
@@ -121,6 +132,54 @@ class MalClient(private val clientId: String) {
             }
             out
         }
+
+    /**
+     * The viewer's currently-watching anime:
+     * `GET /users/@me/animelist?status=watching`, following `paging.next`
+     * (capped at 5 pages of 1000). Progress is
+     * `list_status.num_episodes_watched`.
+     */
+    fun currentlyWatching(token: String): List<MalWatchingEntry> =
+        Http.guardIo("MAL currently watching") {
+            val out = mutableListOf<MalWatchingEntry>()
+            var url: String? = Uri.parse("$API_BASE/users/@me/animelist").buildUpon()
+                .appendQueryParameter("status", "watching")
+                .appendQueryParameter("sort", "list_updated_at")
+                .appendQueryParameter("limit", "1000")
+                .appendQueryParameter("fields", "list_status,main_picture,num_episodes")
+                .build().toString()
+            var pages = 0
+            while (pages < 5) {
+                val currentUrl = url ?: break
+                val resp = Http.get(currentUrl, authHeaders(token))
+                val root = JSONObject(Http.require2xx(resp, "MAL currently watching"))
+                val data = root.optJSONArray("data") ?: return@guardIo out
+                for (i in 0 until data.length()) {
+                    val item = data.optJSONObject(i) ?: continue
+                    val node = item.optJSONObject("node") ?: continue
+                    val status = item.optJSONObject("list_status") ?: JSONObject()
+                    val pic = node.optJSONObject("main_picture")?.optString("large").orEmpty()
+                    out += MalWatchingEntry(
+                        id = node.optLong("id"),
+                        title = node.optString("title", ""),
+                        pictureUrl = pic,
+                        progress = status.optInt("num_episodes_watched"),
+                        totalEpisodes = node.optInt("num_episodes"),
+                    )
+                }
+                url = root.optJSONObject("paging")?.optString("next")
+                    ?.takeIf { it.isNotBlank() }
+                pages++
+            }
+            out
+        }
+
+    /** `GET /users/@me` — the connected MAL account (profile display). */
+    fun me(token: String): MalUser = Http.guardIo("MAL profile") {
+        val resp = Http.get("$API_BASE/users/@me", authHeaders(token))
+        val o = JSONObject(Http.require2xx(resp, "MAL profile"))
+        MalUser(id = o.optLong("id"), name = o.optString("name", ""))
+    }
 
     fun patchProgress(token: String, animeId: Long, progress: Int) {
         Http.guardIo("MAL progress") {

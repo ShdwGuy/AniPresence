@@ -6,11 +6,20 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <!-- Apps RPC: identify the foreground app (user grants via Usage access). -->
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
+    <!-- Resume a pinned custom presence / Apps RPC after reboot. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- Used only to tell the user whether the Discord app is installed
          (unauthenticated RPC needs it signed in). No broad package query. -->
     <queries>
         <package android:name="com.discord" />
+        <!-- Launcher apps, for the Apps RPC picker (no QUERY_ALL_PACKAGES). -->
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
     </queries>
 
     <application
@@ -71,6 +80,16 @@
             android:name=".presence.PresenceService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
+
+        <!-- Restarts a pinned custom presence / Apps RPC after reboot. -->
+        <receiver
+            android:name=".presence.PresenceBootReceiver"
+            android:exported="true"
+            android:enabled="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
 
     </application>
 

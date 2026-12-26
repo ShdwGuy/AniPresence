@@ -4,7 +4,7 @@ AniPresence is an Android app that detects anime playback on your device and kee
 
 ## Status
 
-Initial project scaffold. The Android app, Rust core engine and JNI bridge are being set up; see `docs/` for the intended architecture.
+v1.1.0: media detection, AniList/MAL sync (including a "currently watching" list), Discord presence via the official Social SDK, a custom-presence editor with presets, Apps RPC automation, and presence history. See `docs/` for the architecture.
 
 ## Structure
 
@@ -36,8 +36,9 @@ AniPresence/
 
 1. **Detection** - read playback state from Android `MediaSession`s (with `NotificationListenerService` access) and fall back to media notifications.
 2. **Matching** - normalize the detected title and episode, then match it to an AniList/MyAnimeList entry (Rust core).
-3. **Sync** - queue progress updates locally, dedupe them, and push to the providers with rate-limit-aware retries.
-4. **Presence** - optionally publish the current activity to Discord.
+3. **Sync** - queue progress updates locally, dedupe them, and push to the providers with rate-limit-aware retries. The home screen also lists anime marked Current (AniList) / watching (MAL).
+4. **Presence** - optionally publish the current activity to Discord via the official Social SDK (unauthenticated RPC to the installed Discord app; no Discord user token or third-party gateway client is used).
+5. **Custom presence & automation** - author a custom activity (type, name/details/state, emoji, images, buttons, elapsed/countdown timers), save and re-apply it as a preset, pin it over automation, publish a Playing presence for selected foreground apps (Usage access), keep pinned automation alive across reboots, and review/clear recent presences in History.
 
 Kotlin owns everything Android-specific (services, permissions, UI, storage). Rust owns reusable, platform-agnostic logic and is called through JNI.
 

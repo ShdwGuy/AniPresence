@@ -29,7 +29,7 @@ class PresenceFacade(context: Context) {
             statusMessage = "Discord presence is turned off in settings."
             return false
         }
-        if (req.details.isBlank() && req.state.isBlank()) return false
+        if (req.name.isBlank() && req.details.isBlank() && req.state.isBlank()) return false
 
         val sig = req.signature()
         if (sig == lastSignature) {

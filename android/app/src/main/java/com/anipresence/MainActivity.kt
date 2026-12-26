@@ -2,6 +2,8 @@ package com.anipresence
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
+import android.app.AppOpsManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
@@ -12,10 +14,12 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
+import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -30,10 +34,18 @@ import com.anipresence.core.MediaKind
 import com.anipresence.core.PlaybackEvent
 import com.anipresence.data.SettingsStore
 import com.anipresence.detection.PlaybackRepository
+import com.anipresence.presence.CustomPresence
 import com.anipresence.presence.DiscordNative
+import com.anipresence.presence.PresenceFacade
+import com.anipresence.presence.PresenceRequest
+import com.anipresence.presence.PresenceService
 import com.anipresence.sync.AniListClient
 import com.anipresence.sync.MalClient
+import com.anipresence.sync.MediaDbHelper
+import com.anipresence.sync.ProviderException
 import com.anipresence.sync.TokenVault
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.roundToInt
@@ -63,6 +75,33 @@ class MainActivity : Activity() {
     private lateinit var presenceCard: LinearLayout
     private lateinit var nowTitle: TextView
     private lateinit var nowList: LinearLayout
+    private lateinit var watchingTitle: TextView
+    private lateinit var watchingList: LinearLayout
+    private lateinit var presetsCard: LinearLayout
+    private lateinit var appsCard: LinearLayout
+    private lateinit var historyCard: LinearLayout
+    private lateinit var customStatusView: TextView
+    private val customFields = HashMap<String, EditText>()
+    private val customTypeChips = HashMap<Int, Button>()
+    private var customType: Int = PresenceRequest.TYPE_PLAYING
+    private lateinit var customElapsedSwitch: Switch
+    private lateinit var presetNameField: EditText
+
+    /** One row of the provider "currently watching" list (AniList/MAL). */
+    private data class WatchingUiEntry(
+        val title: String,
+        val progress: Int,
+        val totalEpisodes: Int,
+        val provider: String,
+        val siteUrl: String,
+    )
+
+    private var watchingEntries: List<WatchingUiEntry> = emptyList()
+    private var watchingLoading = false
+    private var watchingError: String? = null
+
+    /** Token fingerprint the loaded watching list belongs to (null = reload). */
+    private var watchingLoadedKey: String? = null
     private val discordValueViews = HashMap<String, TextView>()
     private val accountValueViews = HashMap<String, TextView>()
 
@@ -88,6 +127,7 @@ class MainActivity : Activity() {
             rebuildNowList(events)
             rebuildPresencePreview(events)
             refreshHeader(events)
+            rebuildHistoryList()
         }
     }
 
@@ -312,6 +352,105 @@ class MainActivity : Activity() {
         nowList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(nowList)
 
+        // Provider lists: anime marked CURRENT/watching on AniList/MAL.
+        // Unlike "Now watching" (live playback sessions, empty when
+        // nothing is playing) this is the user's watching list itself.
+        watchingTitle = sectionLabel("CURRENTLY WATCHING")
+        root.addView(watchingTitle)
+        watchingList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(watchingList)
+
+        // Custom presence editor (custom RPC): published via the Social
+        // SDK bridge; while applied it stays pinned over automation.
+        root.addView(sectionLabel("CUSTOM PRESENCE"))
+        val customCard = card()
+        customStatusView = text("", 13f, R.color.ap_text_secondary)
+        customCard.addView(customStatusView)
+        val savedCustom = settings.loadCustom()
+        customType = savedCustom.type
+        val typeRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(12), 0, 0)
+        }
+        listOf(
+            PresenceRequest.TYPE_PLAYING to "Playing",
+            PresenceRequest.TYPE_LISTENING to "Listening",
+            PresenceRequest.TYPE_WATCHING to "Watching",
+        ).forEach { (type, label) ->
+            val chip = Button(this).apply {
+                text = label
+                textSize = 13f
+                isAllCaps = false
+                setTextColor(color(R.color.ap_text_primary))
+                setPadding(dp(12), dp(4), dp(12), dp(4))
+                setOnClickListener {
+                    customType = type
+                    refreshCustomTypeChips()
+                }
+            }
+            chip.layoutParams = LinearLayout.LayoutParams(-2, -2).apply {
+                if (customTypeChips.isNotEmpty()) leftMargin = dp(8)
+            }
+            customTypeChips[type] = chip
+            typeRow.addView(chip)
+        }
+        customCard.addView(typeRow)
+        refreshCustomTypeChips()
+        addCustomField(customCard, "name", "Activity name", savedCustom.name)
+        addCustomField(customCard, "details", "Details (main line)", savedCustom.details)
+        addCustomField(customCard, "state", "State (second line)", savedCustom.state)
+        addCustomField(customCard, "emoji", "Status emoji (optional, e.g. 🎮)", savedCustom.emoji)
+        addCustomField(
+            customCard, "largeImage",
+            "Large image asset key or URL", savedCustom.largeImage,
+        )
+        addCustomField(customCard, "largeText", "Large image hover text", savedCustom.largeText)
+        addCustomField(customCard, "largeUrl", "Large image link URL", savedCustom.largeUrl)
+        addCustomField(
+            customCard, "smallImage",
+            "Small image asset key or URL", savedCustom.smallImage,
+        )
+        addCustomField(customCard, "smallText", "Small image hover text", savedCustom.smallText)
+        addCustomField(customCard, "smallUrl", "Small image link URL", savedCustom.smallUrl)
+        addCustomField(customCard, "btn1Label", "Button 1 label", savedCustom.button1Label)
+        addCustomField(customCard, "btn1Url", "Button 1 URL", savedCustom.button1Url)
+        addCustomField(customCard, "btn2Label", "Button 2 label", savedCustom.button2Label)
+        addCustomField(customCard, "btn2Url", "Button 2 URL", savedCustom.button2Url)
+        addCustomField(
+            customCard, "endMinutes",
+            "Countdown ends after minutes (0 = none)",
+            savedCustom.endAfterMinutes.takeIf { it > 0 }?.toString().orEmpty(),
+        )
+        customElapsedSwitch = Switch(this).apply {
+            text = "Show elapsed time"
+            textSize = 14f
+            isChecked = savedCustom.showElapsed
+        }
+        customCard.addView(customElapsedSwitch)
+        customCard.addView(primaryButton("Apply presence") { applyCustomPresence() })
+        customCard.addView(connectButton("Clear custom presence") { clearCustomPresence() })
+        customCard.addView(text(
+            "Images are Discord asset keys (from your app's Rich Presence " +
+                "assets) or image URLs. Buttons need a label and a URL.",
+            12f, R.color.ap_text_muted,
+        ).apply { setPadding(0, dp(10), 0, 0) })
+        root.addView(customCard)
+
+        // Saved presence configurations.
+        root.addView(sectionLabel("PRESETS"))
+        presetsCard = card()
+        root.addView(presetsCard)
+
+        // Foreground-app automation.
+        root.addView(sectionLabel("APPS RPC"))
+        appsCard = card()
+        root.addView(appsCard)
+
+        // Recently published presences.
+        root.addView(sectionLabel("HISTORY"))
+        historyCard = card()
+        root.addView(historyCard)
+
         // Discord settings + diagnostics.
         root.addView(sectionLabel("DISCORD"))
         val discordCard = card()
@@ -386,6 +525,45 @@ class MainActivity : Activity() {
         ).apply { setPadding(0, dp(10), 0, 0) })
         root.addView(syncCard)
 
+        // In-app release notes / service info.
+        root.addView(sectionLabel("WHAT'S NEW"))
+        val newsCard = card()
+        newsCard.addView(text("v1.1.0", 15f, bold = true))
+        newsCard.addView(text(
+            "• Currently watching: your AniList (Current) and MyAnimeList " +
+                "(watching) anime now show in the app.\n" +
+                "• Custom Presence editor: name, details, state, emoji, type, " +
+                "images, buttons and timers, published via the official " +
+                "Discord Social SDK.\n" +
+                "• Presets, Apps RPC (publish when a selected app is in the " +
+                "foreground), presence history, restart after reboot, and " +
+                "battery-optimisation guidance.",
+            13f, R.color.ap_text_secondary,
+        ).apply { setPadding(0, dp(6), 0, 0) })
+        root.addView(newsCard)
+
+        // Device-data controls.
+        root.addView(sectionLabel("DATA"))
+        val dataCard = card()
+        dataCard.addView(text(
+            "If presence stops when the screen locks, exclude AniPresence " +
+                "from battery optimisation so the background service and " +
+                "automation can keep running.",
+            13f, R.color.ap_text_secondary,
+        ))
+        dataCard.addView(connectButton("Exclude from battery optimisation") {
+            requestBatteryExemption()
+        })
+        dataCard.addView(connectButton("Erase all local data") {
+            confirmEraseAll()
+        })
+        dataCard.addView(text(
+            "Erases provider tokens, presets, history, anime mappings and " +
+                "settings stored on this device.",
+            12f, R.color.ap_text_muted,
+        ).apply { setPadding(0, dp(10), 0, 0) })
+        root.addView(dataCard)
+
         root.addView(text(
             "AniPresence v${BuildConfig.VERSION_NAME} · Presence via the official " +
                 "Discord Social SDK (unauthenticated RPC to the Discord app).",
@@ -410,6 +588,12 @@ class MainActivity : Activity() {
         rebuildAccessCard()
         rebuildPresencePreview(events)
         rebuildNowList(events)
+        rebuildWatchingList()
+        loadWatchingListIfNeeded()
+        rebuildCustomStatus()
+        rebuildPresets()
+        rebuildAppsCard()
+        rebuildHistoryList()
         refreshStatusRows()
     }
 
@@ -468,7 +652,9 @@ class MainActivity : Activity() {
             empty.addView(text("Nothing playing right now", 15f, bold = true))
             empty.addView(text(
                 if (isNotificationAccessGranted()) {
-                    "Play an episode or a track in any app and it will show up here automatically."
+                    "Play an episode or a track in any app and it will show up here " +
+                        "automatically. Your AniList/MAL watching list is under " +
+                        "Currently watching below."
                 } else {
                     "Grant notification access above, then play something — it will appear here."
                 },
@@ -478,6 +664,625 @@ class MainActivity : Activity() {
             return
         }
         events.forEach { event -> nowList.addView(sessionCard(event)) }
+    }
+
+    // ---- "Currently watching" provider list --------------------------------------
+
+    private fun watchingTokenKey(): String {
+        val a = vault.get(TokenVault.ANILIST_TOKEN).orEmpty()
+        val m = vault.get(TokenVault.MAL_ACCESS_TOKEN).orEmpty()
+        return "${a.hashCode()}:${m.hashCode()}"
+    }
+
+    private fun isWatchingConnected(): Boolean =
+        !vault.get(TokenVault.ANILIST_TOKEN).isNullOrBlank() ||
+            !vault.get(TokenVault.MAL_ACCESS_TOKEN).isNullOrBlank()
+
+    /** Mirror SyncWorker's MAL refresh so an expired token still loads the list. */
+    private fun ensureMalAccessToken(): String? {
+        val access = vault.get(TokenVault.MAL_ACCESS_TOKEN) ?: return null
+        val expirySec = vault.get(TokenVault.MAL_EXPIRY_EPOCH_SEC)?.toLongOrNull() ?: 0L
+        val nowSec = System.currentTimeMillis() / 1000
+        if (expirySec > nowSec + 60) return access
+        val refresh = vault.get(TokenVault.MAL_REFRESH_TOKEN) ?: return access
+        return try {
+            val tokens = MalClient(BuildConfig.MAL_CLIENT_ID).refresh(refresh)
+            vault.put(TokenVault.MAL_ACCESS_TOKEN, tokens.accessToken)
+            // MAL rotates refresh tokens: always store the newest one.
+            vault.put(TokenVault.MAL_REFRESH_TOKEN, tokens.refreshToken)
+            vault.put(
+                TokenVault.MAL_EXPIRY_EPOCH_SEC,
+                (nowSec + tokens.expiresInSeconds).toString(),
+            )
+            tokens.accessToken
+        } catch (_: Throwable) {
+            access
+        }
+    }
+
+    /** Fetch AniList CURRENT + MAL watching once per connected token set. */
+    private fun loadWatchingListIfNeeded() {
+        if (!::watchingList.isInitialized || watchingLoading) return
+        if (!isWatchingConnected()) {
+            watchingEntries = emptyList()
+            watchingError = null
+            watchingLoadedKey = watchingTokenKey()
+            rebuildWatchingList()
+            return
+        }
+        if (watchingTokenKey() == watchingLoadedKey) return
+        val anilistToken = vault.get(TokenVault.ANILIST_TOKEN)
+        val malToken = vault.get(TokenVault.MAL_ACCESS_TOKEN)
+        watchingLoading = true
+        watchingError = null
+        rebuildWatchingList()
+        executor.execute {
+            val entries = mutableListOf<WatchingUiEntry>()
+            var error: String? = null
+            if (!anilistToken.isNullOrBlank()) {
+                try {
+                    AniListClient().currentlyWatching(anilistToken).forEach { e ->
+                        entries += WatchingUiEntry(
+                            title = e.titles.firstOrNull().orEmpty(),
+                            progress = e.progress,
+                            totalEpisodes = e.totalEpisodes,
+                            provider = "AniList",
+                            siteUrl = e.siteUrl,
+                        )
+                    }
+                } catch (t: Throwable) {
+                    if (t is ProviderException && (t.code == 401 || t.code == 403)) {
+                        settings.setNeedsReauth("anilist", true)
+                    }
+                    if (error == null) error = t.message ?: "AniList load failed"
+                }
+            }
+            if (!malToken.isNullOrBlank()) {
+                try {
+                    val token = ensureMalAccessToken() ?: malToken
+                    MalClient(BuildConfig.MAL_CLIENT_ID).currentlyWatching(token).forEach { e ->
+                        entries += WatchingUiEntry(
+                            title = e.title,
+                            progress = e.progress,
+                            totalEpisodes = e.totalEpisodes,
+                            provider = "MyAnimeList",
+                            siteUrl = "https://myanimelist.net/anime/${e.id}",
+                        )
+                    }
+                } catch (t: Throwable) {
+                    if (t is ProviderException && (t.code == 401 || t.code == 403)) {
+                        settings.setNeedsReauth("mal", true)
+                    }
+                    if (error == null) error = t.message ?: "MyAnimeList load failed"
+                }
+            }
+            runOnUiThread {
+                watchingLoading = false
+                watchingEntries = entries.toList()
+                watchingError = if (entries.isEmpty()) error else null
+                // MAL refresh may have rotated the stored token; key on the
+                // tokens as they stand now so we don't immediately refetch.
+                watchingLoadedKey = watchingTokenKey()
+                rebuildWatchingList()
+                refreshStatusRows()
+            }
+        }
+    }
+
+    private fun rebuildWatchingList() {
+        if (!::watchingList.isInitialized) return
+        watchingList.removeAllViews()
+        when {
+            watchingLoading -> {
+                watchingTitle.text = "CURRENTLY WATCHING — LOADING…"
+                val c = card()
+                c.addView(text("Loading your watching list…", 15f, bold = true))
+                watchingList.addView(c)
+            }
+            !isWatchingConnected() -> {
+                watchingTitle.text = "CURRENTLY WATCHING"
+                val c = card()
+                c.addView(text("No watching list connected yet", 15f, bold = true))
+                c.addView(text(
+                    "Connect AniList or MyAnimeList under List sync below and the " +
+                        "anime you're currently watching will show up here — even " +
+                        "when nothing is playing.",
+                    13f, R.color.ap_text_secondary,
+                ).apply { setPadding(0, dp(6), 0, 0) })
+                watchingList.addView(c)
+            }
+            watchingEntries.isEmpty() && watchingError != null -> {
+                watchingTitle.text = "CURRENTLY WATCHING"
+                val c = card()
+                c.addView(text("Couldn't load your watching list", 15f, bold = true))
+                c.addView(text(
+                    watchingError.orEmpty(),
+                    13f, R.color.ap_text_secondary,
+                ).apply { setPadding(0, dp(6), 0, 0) })
+                c.addView(connectButton("Retry") {
+                    watchingLoadedKey = null
+                    loadWatchingListIfNeeded()
+                })
+                watchingList.addView(c)
+            }
+            watchingEntries.isEmpty() -> {
+                watchingTitle.text = "CURRENTLY WATCHING — 0"
+                val c = card()
+                c.addView(text("Nothing marked as watching yet", 15f, bold = true))
+                c.addView(text(
+                    "Mark anime as Current on AniList or Watching on MyAnimeList " +
+                        "and they will appear here.",
+                    13f, R.color.ap_text_secondary,
+                ).apply { setPadding(0, dp(6), 0, 0) })
+                watchingList.addView(c)
+            }
+            else -> {
+                val n = watchingEntries.size
+                watchingTitle.text =
+                    if (n == 1) "CURRENTLY WATCHING — 1 ANIME" else "CURRENTLY WATCHING — $n ANIME"
+                watchingEntries.forEach { watchingList.addView(watchingEntryCard(it)) }
+            }
+        }
+    }
+
+    private fun watchingEntryCard(entry: WatchingUiEntry): View {
+        val c = card()
+        if (entry.siteUrl.isNotBlank()) {
+            c.setOnClickListener { openBrowser(entry.siteUrl) }
+        }
+        c.addView(text(
+            entry.title.ifBlank { "(unknown anime)" }, 15f, bold = true,
+        ).apply { maxLines = 2 })
+        val subtitle = when {
+            entry.totalEpisodes > 0 && entry.progress > 0 ->
+                "${entry.progress} / ${entry.totalEpisodes} episodes watched"
+            entry.progress > 0 -> "${entry.progress} episodes watched"
+            entry.totalEpisodes > 0 -> "${entry.totalEpisodes} episodes · not started yet"
+            else -> "On your ${entry.provider} watching list"
+        }
+        c.addView(text(subtitle, 13f, R.color.ap_text_secondary).apply {
+            setPadding(0, dp(4), 0, 0)
+            maxLines = 1
+        })
+        val pillsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        pillsRow.addView(pill(
+            entry.provider,
+            color(R.color.ap_text_primary),
+            color(R.color.ap_violet),
+        ))
+        c.addView(pillsRow)
+        if (entry.totalEpisodes > 0) {
+            val bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 1000
+                progress = (entry.progress * 1000 / entry.totalEpisodes).coerceIn(0, 1000)
+                progressTintList = ColorStateList.valueOf(color(R.color.ap_violet_light))
+                progressBackgroundTintList =
+                    ColorStateList.valueOf(color(R.color.ap_card_stroke))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(5),
+                ).apply { topMargin = dp(12) }
+            }
+            c.addView(bar)
+        }
+        return c
+    }
+
+    // ---- Custom presence editor / presets / Apps RPC / history -------------------
+
+    private fun addCustomField(
+        container: LinearLayout,
+        key: String,
+        hintText: String,
+        initial: String,
+    ) {
+        val et = EditText(this).apply {
+            hint = hintText
+            setText(initial)
+            textSize = 14f
+            setTextColor(color(R.color.ap_text_primary))
+            setHintTextColor(color(R.color.ap_text_muted))
+            background = roundRect(color(R.color.ap_bg), color(R.color.ap_card_stroke), 10)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, -2,
+            ).apply { topMargin = dp(10) }
+        }
+        customFields[key] = et
+        container.addView(et)
+    }
+
+    private fun refreshCustomTypeChips() {
+        for ((type, chip) in customTypeChips) {
+            val selected = type == customType
+            chip.background = roundRect(
+                color(if (selected) R.color.ap_violet else R.color.ap_bg),
+                color(if (selected) R.color.ap_violet else R.color.ap_card_stroke),
+                999,
+            )
+            chip.setTextColor(color(
+                if (selected) R.color.ap_text_primary else R.color.ap_text_secondary
+            ))
+        }
+    }
+
+    private fun customFieldValue(key: String): String =
+        customFields[key]?.text?.toString().orEmpty()
+
+    private fun readCustomEditor(): CustomPresence = CustomPresence(
+        name = customFieldValue("name"),
+        details = customFieldValue("details"),
+        state = customFieldValue("state"),
+        emoji = customFieldValue("emoji"),
+        type = customType,
+        largeImage = customFieldValue("largeImage"),
+        largeText = customFieldValue("largeText"),
+        largeUrl = customFieldValue("largeUrl"),
+        smallImage = customFieldValue("smallImage"),
+        smallText = customFieldValue("smallText"),
+        smallUrl = customFieldValue("smallUrl"),
+        button1Label = customFieldValue("btn1Label"),
+        button1Url = customFieldValue("btn1Url"),
+        button2Label = customFieldValue("btn2Label"),
+        button2Url = customFieldValue("btn2Url"),
+        showElapsed = if (::customElapsedSwitch.isInitialized) {
+            customElapsedSwitch.isChecked
+        } else {
+            true
+        },
+        endAfterMinutes = customFieldValue("endMinutes").toIntOrNull() ?: 0,
+    )
+
+    private fun setCustomEditor(presence: CustomPresence) {
+        fun set(key: String, value: String) {
+            customFields[key]?.setText(value)
+        }
+        set("name", presence.name)
+        set("details", presence.details)
+        set("state", presence.state)
+        set("emoji", presence.emoji)
+        set("largeImage", presence.largeImage)
+        set("largeText", presence.largeText)
+        set("largeUrl", presence.largeUrl)
+        set("smallImage", presence.smallImage)
+        set("smallText", presence.smallText)
+        set("smallUrl", presence.smallUrl)
+        set("btn1Label", presence.button1Label)
+        set("btn1Url", presence.button1Url)
+        set("btn2Label", presence.button2Label)
+        set("btn2Url", presence.button2Url)
+        set(
+            "endMinutes",
+            presence.endAfterMinutes.takeIf { it > 0 }?.toString().orEmpty(),
+        )
+        customType = presence.type
+        refreshCustomTypeChips()
+        if (::customElapsedSwitch.isInitialized) {
+            customElapsedSwitch.isChecked = presence.showElapsed
+        }
+    }
+
+    private fun applyCustomPresence() {
+        val presence = readCustomEditor()
+        if (presence.displayName().isBlank() && presence.details.isBlank() &&
+            presence.state.isBlank()
+        ) {
+            toast("Add a name, details or state first")
+            return
+        }
+        settings.saveCustom(presence)
+        settings.customActive = true
+        settings.customStartSec = System.currentTimeMillis() / 1000
+        PresenceService.start(this)
+        rebuildCustomStatus()
+        toast("Custom presence applied")
+    }
+
+    private fun clearCustomPresence() {
+        settings.customActive = false
+        PresenceFacade(this).clear()
+        stopService(Intent(this, PresenceService::class.java))
+        rebuildCustomStatus()
+        toast("Custom presence cleared")
+    }
+
+    private fun rebuildCustomStatus() {
+        if (!::customStatusView.isInitialized) return
+        customStatusView.text = if (settings.customActive) {
+            val fmt = SimpleDateFormat("HH:mm", Locale.US)
+            val since = fmt.format(Date(settings.customStartSec * 1000))
+            "● Custom presence pinned since $since — it stays until you " +
+                "clear it, even when nothing is playing."
+        } else {
+            "No custom presence active. Apply one and it stays pinned " +
+                "until you clear it."
+        }
+    }
+
+    private fun rebuildPresets() {
+        if (!::presetsCard.isInitialized) return
+        presetsCard.removeAllViews()
+        presetsCard.addView(text(
+            "Save the editor above as a preset, then re-apply it with one tap.",
+            12f, R.color.ap_text_muted,
+        ))
+        val presets = settings.loadPresets()
+        if (presets.isEmpty()) {
+            presetsCard.addView(text(
+                "No presets saved yet.",
+                13f, R.color.ap_text_secondary,
+            ).apply { setPadding(0, dp(10), 0, 0) })
+        }
+        presets.forEachIndexed { index, preset ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(12), 0, 0)
+                setOnClickListener { applyPreset(index) }
+            }
+            val col = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
+            }
+            col.addView(text(preset.label, 14f, bold = true).apply { maxLines = 1 })
+            val subtitle = listOf(
+                preset.presence.typeLabel(),
+                preset.presence.details,
+                preset.presence.state,
+            ).filter { it.isNotBlank() }.joinToString(" · ")
+            col.addView(text(
+                subtitle.ifBlank { "(empty presence)" },
+                12f, R.color.ap_text_secondary,
+            ).apply { maxLines = 1 })
+            row.addView(col)
+            row.addView(connectButton("Delete") {
+                settings.deletePreset(index)
+                rebuildPresets()
+            })
+            presetsCard.addView(row)
+        }
+        val saveRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(14), 0, 0)
+        }
+        presetNameField = EditText(this).apply {
+            hint = "Preset name (optional)"
+            textSize = 14f
+            setTextColor(color(R.color.ap_text_primary))
+            setHintTextColor(color(R.color.ap_text_muted))
+            background = roundRect(color(R.color.ap_bg), color(R.color.ap_card_stroke), 10)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply {
+                rightMargin = dp(10)
+            }
+        }
+        saveRow.addView(presetNameField)
+        saveRow.addView(connectButton("Save preset") { savePresetFromEditor() })
+        presetsCard.addView(saveRow)
+    }
+
+    private fun savePresetFromEditor() {
+        val presence = readCustomEditor()
+        val typed = if (::presetNameField.isInitialized) {
+            presetNameField.text.toString().trim()
+        } else {
+            ""
+        }
+        val label = typed.ifBlank {
+            presence.displayName().ifBlank { presence.details.ifBlank { "Preset" } }
+        }
+        settings.addPreset(label, presence)
+        rebuildPresets()
+        toast("Preset saved")
+    }
+
+    private fun applyPreset(index: Int) {
+        val preset = settings.loadPresets().getOrNull(index) ?: return
+        setCustomEditor(preset.presence)
+        applyCustomPresence()
+    }
+
+    private fun rebuildAppsCard() {
+        if (!::appsCard.isInitialized) return
+        appsCard.removeAllViews()
+        appsCard.addView(switchRow(
+            "Apps RPC (foreground app)",
+            { settings.appsRpcEnabled },
+        ) { v ->
+            settings.appsRpcEnabled = v
+            if (v) {
+                if (!hasUsageAccess()) {
+                    toast("Grant Usage access so AniPresence can detect the foreground app")
+                    openUsageAccessSettings()
+                } else if (settings.selectedApps().isNotEmpty()) {
+                    PresenceService.start(this)
+                }
+            }
+            rebuildAppsCard()
+        })
+        val selected = settings.selectedApps()
+        val usageText = if (hasUsageAccess()) {
+            "Usage access granted."
+        } else {
+            "Usage access not granted."
+        }
+        val selectedText = if (selected.isEmpty()) {
+            "No apps selected yet."
+        } else {
+            val names = selected.take(3).map { appLabel(it) }
+            val extra = if (selected.size > 3) " +${selected.size - 3} more" else ""
+            "${selected.size} selected: ${names.joinToString(", ")}$extra"
+        }
+        appsCard.addView(text(
+            "$usageText $selectedText",
+            13f, R.color.ap_text_secondary,
+        ).apply { setPadding(0, dp(6), 0, 0) })
+        if (!hasUsageAccess()) {
+            appsCard.addView(primaryButton("Grant usage access") {
+                openUsageAccessSettings()
+            })
+        }
+        appsCard.addView(connectButton("Choose apps…") { showAppPicker() })
+        appsCard.addView(text(
+            "Publishes a Playing presence while a selected app is in the " +
+                "foreground and no media is playing. Elapsed time counts " +
+                "from when the app was opened.",
+            12f, R.color.ap_text_muted,
+        ).apply { setPadding(0, dp(10), 0, 0) })
+    }
+
+    private fun hasUsageAccess(): Boolean {
+        val appOps = getSystemService(AppOpsManager::class.java) ?: return false
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            appOps.unsafeCheckOpNoThrow(
+                AppOpsManager.OPSTR_GET_USAGE_STATS,
+                android.os.Process.myUid(), packageName,
+            )
+        } else {
+            appOps.checkOpNoThrow(
+                AppOpsManager.OPSTR_GET_USAGE_STATS,
+                android.os.Process.myUid(), packageName,
+            )
+        }
+        return mode == AppOpsManager.MODE_ALLOWED
+    }
+
+    private fun openUsageAccessSettings() {
+        val opened = runCatching {
+            startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+            true
+        }.getOrDefault(false)
+        if (!opened) {
+            runCatching { startActivity(Intent(Settings.ACTION_SETTINGS)) }
+        }
+    }
+
+    private fun showAppPicker() {
+        executor.execute {
+            val intent = Intent(Intent.ACTION_MAIN)
+                .addCategory(Intent.CATEGORY_LAUNCHER)
+            val resolved = packageManager.queryIntentActivities(intent, 0)
+            val apps = resolved
+                .mapNotNull { r ->
+                    val pkg = r.activityInfo?.packageName ?: return@mapNotNull null
+                    pkg to r.loadLabel(packageManager).toString()
+                }
+                .distinctBy { it.first }
+                .sortedBy { it.second.lowercase(Locale.US) }
+            runOnUiThread {
+                if (apps.isEmpty()) {
+                    toast("No launchable apps found")
+                    return@runOnUiThread
+                }
+                val labels = apps.map { it.second }.toTypedArray()
+                val packages = apps.map { it.first }
+                val selected = settings.selectedApps()
+                val checked = BooleanArray(apps.size) { packages[it] in selected }
+                AlertDialog.Builder(this)
+                    .setTitle("Apps for Apps RPC")
+                    .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
+                        checked[which] = isChecked
+                    }
+                    .setPositiveButton("Save") { _, _ ->
+                        val chosen = packages.filterIndexed { i, _ -> checked[i] }.toSet()
+                        settings.saveSelectedApps(chosen)
+                        rebuildAppsCard()
+                        if (settings.appsRpcEnabled && chosen.isNotEmpty()) {
+                            PresenceService.start(this)
+                        }
+                        toast("Saved ${chosen.size} app(s)")
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+        }
+    }
+
+    private fun rebuildHistoryList() {
+        if (!::historyCard.isInitialized) return
+        historyCard.removeAllViews()
+        val entries = settings.loadHistory()
+        if (entries.isEmpty()) {
+            historyCard.addView(text(
+                "Nothing published yet. Anime, music, custom and app " +
+                    "presences you publish will appear here.",
+                13f, R.color.ap_text_secondary,
+            ))
+            return
+        }
+        val fmt = SimpleDateFormat("MMM d, HH:mm", Locale.US)
+        entries.forEach { entry ->
+            val col = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(8), 0, 0)
+            }
+            col.addView(text("● ${entry.label}", 14f, bold = true).apply { maxLines = 1 })
+            col.addView(text(
+                "${entry.kind} · ${fmt.format(Date(entry.epochSec * 1000))}",
+                12f, R.color.ap_text_secondary,
+            ))
+            historyCard.addView(col)
+        }
+        historyCard.addView(connectButton("Clear history") {
+            settings.clearHistory()
+            rebuildHistoryList()
+        })
+    }
+
+    private fun requestBatteryExemption() {
+        val pm = getSystemService(PowerManager::class.java)
+        if (pm?.isIgnoringBatteryOptimizations(packageName) == true) {
+            toast("Already excluded from battery optimisation")
+            return
+        }
+        val opened = runCatching {
+            startActivity(Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:$packageName"),
+            ))
+            true
+        }.getOrDefault(false)
+        if (!opened) {
+            runCatching {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            }
+        }
+    }
+
+    private fun confirmEraseAll() {
+        AlertDialog.Builder(this)
+            .setTitle("Erase all local data?")
+            .setMessage(
+                "This removes provider tokens, presets, history, anime " +
+                    "mappings and settings stored on this device. " +
+                    "This cannot be undone."
+            )
+            .setPositiveButton("Erase") { _, _ -> eraseAllData() }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun eraseAllData() {
+        PresenceFacade(this).clear()
+        stopService(Intent(this, PresenceService::class.java))
+        listOf(
+            TokenVault.ANILIST_TOKEN,
+            TokenVault.ANILIST_REFRESH_TOKEN,
+            TokenVault.MAL_ACCESS_TOKEN,
+            TokenVault.MAL_REFRESH_TOKEN,
+            TokenVault.MAL_EXPIRY_EPOCH_SEC,
+        ).forEach { vault.remove(it) }
+        runCatching { MediaDbHelper(this).clearAllData() }
+        settings.eraseAll()
+        watchingLoadedKey = null
+        watchingEntries = emptyList()
+        watchingError = null
+        setCustomEditor(CustomPresence())
+        refreshAll()
+        toast("All local AniPresence data erased")
     }
 
     private fun sessionCard(event: PlaybackEvent): View {
@@ -792,7 +1597,13 @@ class MainActivity : Activity() {
     }
 
     private fun accountState(provider: String, tokenKey: String): Pair<String, Int> {
-        if (vault.get(tokenKey) != null) return "Connected ✓" to R.color.ap_live_green
+        if (vault.get(tokenKey) != null) {
+            val user = settings.getString(
+                if (provider == "anilist") "anilist_username" else "mal_username"
+            )
+            val label = if (!user.isNullOrBlank()) "Connected ✓ @$user" else "Connected ✓"
+            return label to R.color.ap_live_green
+        }
         if (settings.needsReauth(provider)) {
             return "Expired — tap Connect to re-link" to R.color.ap_warn
         }
@@ -958,6 +1769,9 @@ class MainActivity : Activity() {
                             vault.put(TokenVault.ANILIST_REFRESH_TOKEN, it)
                         }
                         settings.setNeedsReauth("anilist", false)
+                        if (viewer.second.isNotBlank()) {
+                            settings.putString("anilist_username", viewer.second)
+                        }
                         runOnUiThread {
                             toast("AniList connected as ${viewer.second}")
                             refreshAll()
@@ -982,6 +1796,17 @@ class MainActivity : Activity() {
                         (System.currentTimeMillis() / 1000 + expiresIn).toString(),
                     )
                     settings.setNeedsReauth("mal", false)
+                    val malToken = accessToken
+                    executor.execute {
+                        runCatching {
+                            MalClient(BuildConfig.MAL_CLIENT_ID).me(malToken)
+                        }.onSuccess { me ->
+                            if (me.name.isNotBlank()) {
+                                settings.putString("mal_username", me.name)
+                            }
+                            runOnUiThread { refreshAll() }
+                        }
+                    }
                     toast("MyAnimeList connected")
                     refreshAll()
                     return
@@ -1009,6 +1834,13 @@ class MainActivity : Activity() {
                             (System.currentTimeMillis() / 1000 + tokens.expiresInSeconds).toString()
                         )
                         settings.setNeedsReauth("mal", false)
+                        runCatching {
+                            MalClient(BuildConfig.MAL_CLIENT_ID).me(tokens.accessToken)
+                        }.onSuccess { me ->
+                            if (me.name.isNotBlank()) {
+                                settings.putString("mal_username", me.name)
+                            }
+                        }
                         runOnUiThread {
                             toast("MyAnimeList connected")
                             refreshAll()
